@@ -1,0 +1,26 @@
+{
+  "command": "node",
+  "args": [
+    "main.js"
+  ],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Flash 3.8",
+  "description": "Gemini 3.8 Flash + Orchestrator · 1M 上下文解锁 · 可配置自动压缩 (默认 60%)",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Flash 3.8",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Flash 3.8"
+      }
+    ]
+  }
+}

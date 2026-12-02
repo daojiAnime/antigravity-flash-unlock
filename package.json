@@ -1,0 +1,15 @@
+{
+  "name": "antigravity-flash-unlock",
+  "version": "1.0.0",
+  "description": "Standalone Antigravity plugin: restore Gemini 3.8 Flash + Orchestrator, full context unlock, and configurable auto-compact (default 60%).",
+  "main": "main.js",
+  "bin": {
+    "agy-flash-unlock": "./cli.js"
+  },
+  "scripts": {
+    "test": "node --test plugin.test.js"
+  },
+  "engines": {
+    "node": ">=22.4.0"
+  }
+}

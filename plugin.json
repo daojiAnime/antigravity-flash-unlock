@@ -1,0 +1,7 @@
+{
+  "name": "antigravity-flash-unlock",
+  "displayName": "Flash 3.8",
+  "version": "1.0.0",
+  "description": "恢复 Gemini 3.8 Flash 与 Orchestrator，完全解锁 1M 上下文窗口，并支持可配置自动压缩（默认 60%）。",
+  "logo": "assets/logo.svg"
+}
