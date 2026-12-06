@@ -455,3 +455,368 @@ test('sidecar: HTTP API 鉴权与阈值配置读写 (默认 60%)', async () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('macos-binary-utils + unlock [S4]: arm64 重签使用 16KB 页大小，且 4KB 旧签名幂等自动修复', () => {
+  const macUtils = require('./macos-binary-utils');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fu-macho-'));
+  try {
+    const makeMachO = (cputype) => {
+      const buf = Buffer.alloc(0x200);
+      buf.writeUInt32LE(0xfeedfacf, 0);
+      buf.writeUInt32LE(cputype, 4);
+      buf.writeUInt32LE(2, 16); // ncmds: __TEXT + __LINKEDIT
+      buf.writeUInt32LE(144, 20); // sizeofcmds
+      buf.writeUInt32LE(0x19, 32); // LC_SEGMENT_64(__TEXT)
+      buf.writeUInt32LE(72, 36);
+      buf.write('__TEXT', 40, 'ascii');
+      buf.writeBigUInt64LE(0x100000000n, 56);
+      buf.writeBigUInt64LE(0x200n, 64);
+      buf.writeBigUInt64LE(0n, 72);
+      buf.writeBigUInt64LE(0x200n, 80);
+      buf.writeUInt32LE(0x19, 104); // LC_SEGMENT_64(__LINKEDIT)
+      buf.writeUInt32LE(72, 108);
+      buf.write('__LINKEDIT', 112, 'ascii');
+      buf.writeBigUInt64LE(0x100000200n, 128);
+      buf.writeBigUInt64LE(0n, 136);
+      buf.writeBigUInt64LE(0x200n, 144);
+      buf.writeBigUInt64LE(0n, 152);
+      return buf;
+    };
+    const arm64Path = path.join(tmpDir, 'bin_arm64');
+    const x64Path = path.join(tmpDir, 'bin_x64');
+    fs.writeFileSync(arm64Path, makeMachO(macUtils.CPU_TYPE_ARM64));
+    fs.writeFileSync(x64Path, makeMachO(macUtils.CPU_TYPE_X86_64));
+
+    const signCalls = [];
+    let reportedPageSize = 4096;
+    const mockCodesign = (_bin, args) => {
+      if (args[0] === '-dv') return `CodeDirectory v=20400\nPage size=${reportedPageSize}\n`;
+      if (args.includes('--sign')) signCalls.push(args);
+      return '';
+    };
+
+    // 1. arm64 重签携带 --pagesize 16384，x64 不携带
+    const rArm = macUtils.resignMachOFileSync(arm64Path, null, { _execFileSync: mockCodesign });
+    assert.equal(rArm.pagesize, 16384);
+    assert.equal(signCalls[0][signCalls[0].indexOf('--pagesize') + 1], '16384');
+
+    signCalls.length = 0;
+    const rX64 = macUtils.resignMachOFileSync(x64Path, null, { _execFileSync: mockCodesign });
+    assert.equal(rX64.pagesize, null);
+    assert.ok(!signCalls[0].includes('--pagesize'));
+
+    // 2. 已补丁 arm64 若旧签名为 4KB，幂等分支自动触发 16KB 原子修复（仅 darwin 生效）
+    if (process.platform === 'darwin') {
+      signCalls.length = 0;
+      const baseRes = { ok: true, alreadyPatched: true, message: '已是动态模式。' };
+      const analysis = { status: 'patched_runtime_unconfirmed', arch: 'arm64', targetPath: arm64Path };
+
+      reportedPageSize = 4096;
+      const repaired = unlock.maybeRepairArm64PageSizeSync(
+        { mode: 'dynamic' },
+        analysis,
+        baseRes,
+        { _execFileSync: mockCodesign }
+      );
+      assert.equal(repaired.resigned, true);
+      assert.equal(repaired.signResult.pagesize, 16384);
+      assert.equal(signCalls.length, 1);
+
+      // 已是 16KB 签名或切回 default 模式时，不应重复重签
+      signCalls.length = 0;
+      reportedPageSize = 16384;
+      const skipped16k = unlock.maybeRepairArm64PageSizeSync(
+        { mode: 'dynamic' },
+        analysis,
+        baseRes,
+        { _execFileSync: mockCodesign }
+      );
+      assert.equal(skipped16k, baseRes);
+      assert.equal(signCalls.length, 0);
+
+      reportedPageSize = 4096;
+      const skippedDefault = unlock.maybeRepairArm64PageSizeSync(
+        { mode: 'default' },
+        analysis,
+        baseRes,
+        { _execFileSync: mockCodesign }
+      );
+      assert.equal(skippedDefault, baseRes);
+      assert.equal(signCalls.length, 0);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('agy-flash-patch.py [S1]: encode_veneer 生成符合 ARMv8 ISA 真值的 ADRP+ADD+BR 并拒绝超 ±4GB 偏移', () => {
+  const { execFileSync } = require('child_process');
+  const scriptPath = path.join(__dirname, 'agy-flash-patch.py');
+  const pyCode = `
+import importlib.util, struct, sys
+
+spec = importlib.util.spec_from_file_location("agy_flash_patch", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+
+# 独立真值（已由 Apple otool -tVj 反汇编核验）
+# 正向 >128MB: 0x100001174 -> 0x10b07c4c0 (+0xb07b000 页 + 0x4c0)
+fwd = struct.unpack("<III", mod.encode_veneer(0x100001174, 0x10b07c4c0))
+assert fwd == (0xF00583D0, 0x91130210, 0xD61F0200), f"fwd={tuple(hex(w) for w in fwd)}"
+
+# 反向 >128MB: 0x180001000 -> 0x100001234 (-0x80000000 页 + 0x234)
+bwd = struct.unpack("<III", mod.encode_veneer(0x180001000, 0x100001234))
+assert bwd == (0x90C00010, 0x9108D210, 0xD61F0200), f"bwd={tuple(hex(w) for w in bwd)}"
+
+# 超过 ±4GB 必须报错
+for src, dst in [(0x100000000, 0x200001000), (0x200001000, 0x100000000)]:
+    try:
+        mod.encode_veneer(src, dst)
+        raise AssertionError(f"expected PatchError for {src:#x} -> {dst:#x}")
+    except mod.PatchError:
+        pass
+print("OK")
+`;
+  const out = execFileSync('python3', ['-B', '-c', pyCode, scriptPath], { encoding: 'utf8' });
+  assert.equal(out.trim(), 'OK');
+});
+
+test('agy-flash-patch.py [S2]: patch_binary 端到端覆盖 >128MB veneer/直跳、幂等、header 16B 预留与函数尾 RET 兜底', () => {
+  const { execFileSync } = require('child_process');
+  const scriptPath = path.join(__dirname, 'agy-flash-patch.py');
+  const pyCode = `
+import importlib.util, json, struct, sys
+
+spec = importlib.util.spec_from_file_location("agy_flash_patch", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+
+def build_synthetic_macho(*, header_gap: int, has_cs: bool, add_ret_pad_funcs: bool = False) -> tuple[bytes, int, int]:
+    # 构造 128.1MB __TEXT 段，使低地址 hook (>128MB) 必走 veneer，高地址 hook (<128MB) 走直跳
+    seg_size = 0x8020000
+    tail_pad = 0x1000
+    last_sect_end = seg_size - tail_pad
+    buf = bytearray(seg_size)
+
+    ncmds = 2 if has_cs else 1
+    lc_text_size = 72 + 80 * 2
+    sizeofcmds = lc_text_size + (16 if has_cs else 0)
+    hdr_end = 32 + sizeofcmds
+    text_off = hdr_end + header_gap
+    text_size = 0x01000000  # 16MB __text
+
+    # mach_header_64
+    struct.pack_into("<IIIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, ncmds, sizeofcmds, 0, 0)
+    # LC_SEGMENT_64(__TEXT)
+    off = 32
+    struct.pack_into("<II", buf, off, 0x19, lc_text_size)
+    buf[off + 8:off + 14] = b"__TEXT"
+    struct.pack_into("<QQQQIIII", buf, off + 24, 0x100000000, seg_size, 0, seg_size, 5, 5, 2, 0)
+    # Section 1: __text
+    s1 = off + 72
+    buf[s1:s1 + 6] = b"__text"
+    struct.pack_into("<QQI", buf, s1 + 32, 0x100000000 + text_off, text_size, text_off)
+    # Section 2: __lrodata_gopcln (紧跟 __text 一直占到 seg_size - tail_pad)
+    s2 = s1 + 80
+    ro_off = text_off + text_size
+    ro_size = last_sect_end - ro_off
+    buf[s2:s2 + 16] = b"__lrodata_gopcln"
+    struct.pack_into("<QQI", buf, s2 + 32, 0x100000000 + ro_off, ro_size, ro_off)
+    if has_cs:
+        cs_off = off + lc_text_size
+        struct.pack_into("<IIII", buf, cs_off, 0x1D, 16, 0, 0)
+
+    # 3 个目标函数指令 + 2 个候选 padding 函数（测试函数尾 RET 兜底）
+    f_fetch_e = 0x000100   # va ~ 0x1000002xx -> 到 cave 0x10801f040 超 128MB
+    f_disp_e  = 0x000200   # va ~ 0x1000003xx -> 超 128MB
+    f_nonterm = 0x000300   # 结尾为非终结指令 + 12B 零（必须跳过）
+    f_retpad1 = 0x000400   # 结尾为 RET + 12B 零（可分配）
+    f_retpad2 = 0x000500   # 结尾为 RET + 12B 零（可分配）
+    f_orch_e  = 0x00800000 # va ~ 0x100800xxx -> 到 cave 0x10801f040 约 120MB (<128MB, 直跳)
+
+    struct.pack_into("<IIII", buf, text_off + f_fetch_e, mod.ENC_MOV_X1_XZR, 0xAA1F03E2, 0xF85F83FD, 0xAA1F03E3)
+    struct.pack_into("<IIII", buf, text_off + f_disp_e, 0xB4000062, mod.enc_ldp(3, 4, 2, 0x8), 0x14000003, 0xAA1F03E3)
+    struct.pack_into("<III", buf, text_off + f_orch_e, mod.ENC_ORR_X6_XZR_1, 0xAA0603E7, 0x94000010)
+    if add_ret_pad_funcs:
+        struct.pack_into("<I", buf, text_off + f_nonterm, 0x91000000)  # add x0, x0, #0
+        struct.pack_into("<I", buf, text_off + f_retpad1, mod.ENC_RET)
+        struct.pack_into("<I", buf, text_off + f_retpad2, mod.ENC_RET)
+
+    # 最小合法 Go pclntab（nfunc=1008，紧放于 ro_off 头部便于毫秒级定位）
+    nfunc = 1008
+    names = [
+        mod.SYM_FETCH, mod.SYM_TO_CONFIG, "dummy.nonterm", "dummy.ret1", "dummy.ret2", "dummy.after", mod.SYM_ORCH_ROLES,
+    ]
+    func_entries = [
+        (f_fetch_e, 0x10), (f_disp_e, 0x10), (f_nonterm, 0x10), (f_retpad1, 0x10), (f_retpad2, 0x10),
+        (f_retpad2 + 0x10, 0x10), (f_orch_e, 0x40),
+    ]
+    # 在相邻函数边界间不留假空洞：用非终结指令占位 f_fetch_e / f_disp_e 末尾
+    struct.pack_into("<I", buf, text_off + f_disp_e - 4, 0x91000000)
+    struct.pack_into("<I", buf, text_off + f_nonterm - 4, 0x91000000)
+    struct.pack_into("<I", buf, text_off + f_retpad1 - 4, 0x91000000)
+    struct.pack_into("<I", buf, text_off + f_retpad2 - 4, 0x91000000)
+    if add_ret_pad_funcs:
+        # 仅给 dummy.ret1 (0x400..0x410) 与 dummy.ret2 (0x500..0x510) 保留 RET + 12B 零填充
+        func_entries[2] = (f_nonterm, 0x10)
+        func_entries[3] = (f_retpad1, 0x10)
+        func_entries[4] = (f_retpad2, 0x10)
+        names.insert(4, "dummy.gap1")
+        func_entries.insert(4, (f_retpad1 + 0x10, 0x10))
+        struct.pack_into("<I", buf, text_off + f_retpad1 + 0x10, 0x91000000)
+        struct.pack_into("<I", buf, text_off + f_retpad2 + 0x10, 0x91000000)
+        struct.pack_into("<I", buf, text_off + f_orch_e - 4, 0x91000000)
+    while len(func_entries) < nfunc:
+        idx = len(func_entries)
+        func_entries.append((f_orch_e + 0x100 + idx * 0x10, 0x10))
+        names.append(f"dummy.f{idx}")
+
+    name_blob = bytearray()
+    name_offs = []
+    for n in names:
+        name_offs.append(len(name_blob))
+        name_blob += n.encode("ascii") + b"\\x00"
+
+    pcln_base = ro_off + 0x100
+    fnstart_rel = 0x80
+    pcln_rel = (fnstart_rel + len(name_blob) + 0x1F) & ~0x1F
+    struct.pack_into("<IBBBB", buf, pcln_base, mod.PCLNTAB_MAGIC, 0, 0, 4, 8)
+    struct.pack_into("<Q", buf, pcln_base + 8, nfunc)
+    struct.pack_into("<Q", buf, pcln_base + 32, fnstart_rel)
+    struct.pack_into("<Q", buf, pcln_base + 64, pcln_rel)
+    buf[pcln_base + fnstart_rel:pcln_base + fnstart_rel + len(name_blob)] = name_blob
+
+    ftab_off = pcln_base + pcln_rel
+    finfo_base_rel = (nfunc + 1) * 8
+    for i, (eoff, _sz) in enumerate(func_entries):
+        finfo_rel = finfo_base_rel + i * 8
+        struct.pack_into("<II", buf, ftab_off + i * 8, eoff, finfo_rel)
+        struct.pack_into("<Ii", buf, ftab_off + finfo_rel, eoff, name_offs[i])
+    last_e, last_sz = func_entries[-1]
+    struct.pack_into("<II", buf, ftab_off + nfunc * 8, last_e + last_sz, 0)
+
+    # 嵌入与真实二进制同形态的 pretty-printed orchestrator-model-roles JSON（压缩空白后足够塞入两个模型名）
+    inner = json.dumps({"orchestrators": ["gemini-3.5-pro", "claude-4"], "executors": ["gemini-3.5-pro", "claude-4"]}, indent=8)
+    outer = json.dumps(inner).encode("ascii")
+    roles_payload = b'"orchestrator-model-roles": ' + outer
+    roles_pos = ro_off + 0x20000
+    buf[roles_pos:roles_pos + len(roles_payload)] = roles_payload
+    return bytes(buf), hdr_end, text_off
+
+# 场景 1 + 2: 无 LC_CODE_SIGNATURE + 40B header 间隙 -> 2 个超距 hook 用 veneer 且不碰 [hdr_end, hdr_end+16)，1 个近距直跳，二次运行幂等
+raw1, hdr_end1, _ = build_synthetic_macho(header_gap=40, has_cs=False)
+res1 = mod.patch_binary(raw1)
+assert not res1.unchanged and not res1.patched and res1.is_fresh
+by_name = {h.name: h for h in res1.hooks}
+assert by_name["fetchAvailable"].mode == "veneer"
+assert by_name["modelDetailsToCfg"].mode == "veneer"
+assert by_name["parseOrchRoles"].mode == "direct"
+# header 末尾 16B 必须保持全零（为 codesign 追加 LC_CODE_SIGNATURE 预留）
+assert res1.buf[hdr_end1:hdr_end1 + 16] == b"\\x00" * 16
+# 二次调用必须完全幂等
+res2 = mod.patch_binary(res1.buf)
+assert res2.unchanged and res2.patched and not res2.is_fresh
+assert res2.buf == res1.buf
+assert [h.tramp_va for h in res2.hooks] == [h.tramp_va for h in res1.hooks]
+
+# 场景 3: 0B header 间隙 -> 兜底使用 pclntab 函数尾 RET 后 12B 零填充，并跳过非终结指令后的零区
+raw3, _, text_off3 = build_synthetic_macho(header_gap=0, has_cs=True, add_ret_pad_funcs=True)
+res3 = mod.patch_binary(raw3)
+tramp_offs = sorted(h.tramp_off for h in res3.hooks if h.mode == "veneer")
+assert tramp_offs == [text_off3 + 0x404, text_off3 + 0x504], f"got {[hex(x) for x in tramp_offs]}"
+assert res3.buf[text_off3 + 0x304:text_off3 + 0x310] == b"\\x00" * 12  # 非终结指令后零区未被触碰
+print("OK")
+`;
+  const out = execFileSync('python3', ['-B', '-c', pyCode, scriptPath], { encoding: 'utf8' });
+  assert.equal(out.trim(), 'OK');
+});
+
+test('agy-flash-patch.py [S3]: CLI --locate --json 契约与 --restore 原子还原且无临时文件残留', () => {
+  const { execFileSync } = require('child_process');
+  const scriptPath = path.join(__dirname, 'agy-flash-patch.py');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fu-agy-cli-'));
+  try {
+    const binPath = path.join(tmpDir, 'agy_mini');
+    const mkCode = `
+import json, struct, sys
+seg_size, tail_pad = 0x20000, 0x1000
+buf = bytearray(seg_size)
+lc_text_size = 72 + 80 * 2
+sizeofcmds = lc_text_size + 16
+text_off, text_size = 0x200, 0x4000
+ro_off, ro_size = text_off + text_size, (seg_size - tail_pad) - (text_off + text_size)
+struct.pack_into("<IIIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 2, sizeofcmds, 0, 0)
+off = 32
+struct.pack_into("<II", buf, off, 0x19, lc_text_size)
+buf[off + 8:off + 14] = b"__TEXT"
+struct.pack_into("<QQQQIIII", buf, off + 24, 0x100000000, seg_size, 0, seg_size, 5, 5, 2, 0)
+s1, s2 = off + 72, off + 72 + 80
+buf[s1:s1 + 6] = b"__text"
+struct.pack_into("<QQI", buf, s1 + 32, 0x100000000 + text_off, text_size, text_off)
+buf[s2:s2 + 16] = b"__lrodata_gopcln"
+struct.pack_into("<QQI", buf, s2 + 32, 0x100000000 + ro_off, ro_size, ro_off)
+struct.pack_into("<IIII", buf, off + lc_text_size, 0x1D, 16, 0, 0)
+
+struct.pack_into("<III", buf, text_off + 0x100, 0xAA1F03E1, 0xAA1F03E2, 0xF85F83FD)
+struct.pack_into("<III", buf, text_off + 0x200, 0xB4000062, 0xA9409043, 0x14000003)
+struct.pack_into("<III", buf, text_off + 0x300, 0xB24003E6, 0xAA0603E7, 0x94000010)
+
+nfunc = 1004
+names = [
+    "codeassistclient.(*CodeAssistClient).fetchAvailableModels",
+    "codeassistclient.modelDetailsToClientModelConfig",
+    "store.parseOrchestratorRoles",
+] + [f"f.{i}" for i in range(nfunc - 3)]
+entries = [0x100, 0x200, 0x300] + [0x400 + i * 8 for i in range(nfunc - 3)]
+name_blob, name_offs = bytearray(), []
+for n in names:
+    name_offs.append(len(name_blob))
+    name_blob += n.encode("ascii") + b"\\x00"
+pcln_base = ro_off + 0x100
+fnstart_rel = 0x80
+pcln_rel = (fnstart_rel + len(name_blob) + 0x1F) & ~0x1F
+struct.pack_into("<IBBBB", buf, pcln_base, 0xFFFFFFF1, 0, 0, 4, 8)
+struct.pack_into("<Q", buf, pcln_base + 8, nfunc)
+struct.pack_into("<Q", buf, pcln_base + 32, fnstart_rel)
+struct.pack_into("<Q", buf, pcln_base + 64, pcln_rel)
+buf[pcln_base + fnstart_rel:pcln_base + fnstart_rel + len(name_blob)] = name_blob
+ftab = pcln_base + pcln_rel
+finfo_base = (nfunc + 1) * 8
+for i, e in enumerate(entries):
+    finfo = finfo_base + i * 8
+    struct.pack_into("<II", buf, ftab + i * 8, e, finfo)
+    struct.pack_into("<Ii", buf, ftab + finfo, e, name_offs[i])
+struct.pack_into("<II", buf, ftab + nfunc * 8, entries[-1] + 8, 0)
+
+inner = json.dumps({"orchestrators": ["gemini-3.5-pro", "claude-4"], "executors": ["gemini-3.5-pro", "claude-4"]}, indent=8)
+payload = b'"orchestrator-model-roles": ' + json.dumps(inner).encode("ascii")
+buf[ro_off + 0x10000:ro_off + 0x10000 + len(payload)] = payload
+open(sys.argv[1], "wb").write(buf)
+`;
+    execFileSync('python3', ['-B', '-c', mkCode, binPath], { encoding: 'utf8' });
+
+    const locateOut = execFileSync('python3', ['-B', scriptPath, '--binary', binPath, '--locate', '--json'], { encoding: 'utf8' });
+    const summary = JSON.parse(locateOut);
+    assert.equal(summary.patched, false);
+    assert.equal(summary.hooks.length, 3);
+    assert.ok(summary.hooks.every((h) => h.mode === 'direct'));
+    assert.equal(summary.orchestratorRoles.willChange, true);
+
+    assert.throws(
+      () => execFileSync('python3', ['-B', scriptPath, '--binary', binPath, '--restore'], { stdio: 'pipe' }),
+      /Backup not found/
+    );
+
+    const origBytes = fs.readFileSync(binPath);
+    fs.writeFileSync(`${binPath}.flash-bak`, origBytes);
+    fs.writeFileSync(binPath, Buffer.from('corrupted-placeholder'));
+    execFileSync('python3', ['-B', scriptPath, '--binary', binPath, '--restore'], { encoding: 'utf8' });
+    assert.equal(Buffer.compare(fs.readFileSync(binPath), origBytes), 0);
+    assert.deepEqual(fs.readdirSync(tmpDir).filter((f) => f.includes('.restoring')), []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

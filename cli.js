@@ -35,6 +35,24 @@ function getArgVal(args, flag) {
   return null;
 }
 
+function readCliFlashStatus(cliBin) {
+  if (!cliBin) return null;
+  const pyPatch = path.join(__dirname, 'agy-flash-patch.py');
+  if (!fs.existsSync(pyPatch)) return null;
+  try {
+    const raw = execFileSync('python3', [pyPatch, '--binary', cliBin, '--locate', '--json'], {
+      encoding: 'utf8',
+      timeout: 15000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const parsed = JSON.parse(raw);
+    return { ok: true, ...parsed };
+  } catch (e) {
+    const detail = String(e && e.stderr ? e.stderr : e && e.message ? e.message : '检查失败').trim();
+    return { ok: false, error: detail.split(/\r?\n/)[0] || '检查失败' };
+  }
+}
+
 async function run() {
   const args = process.argv.slice(2);
   const cmd = args[0] || 'status';
@@ -113,7 +131,8 @@ async function run() {
     const desktop = desktopBin ? await unlock.analyzeBinaryAsync(desktopBin) : null;
     const cliBin = unlock.detectCliBinary();
     const cli = cliBin ? await unlock.analyzeBinaryAsync(cliBin) : null;
-    const out = { asar, pluginReg, settings, desktop, cli };
+    const cliFlash = cliBin ? readCliFlashStatus(cliBin) : null;
+    const out = { asar, pluginReg, settings, desktop, cli, cliFlash };
     if (args.includes('--json')) {
       console.log(JSON.stringify(out, null, 2));
       return;
@@ -123,6 +142,14 @@ async function run() {
     console.log(`🗜️ 自动压缩: ${settings.autoCompactEnabled ? '已启用' : '已关闭'} · 阈值 ${settings.autoCompactThreshold}% (${mainMod.getSettingsPath()})`);
     console.log(`🔓 Desktop 上下文: ${desktop ? `${desktop.statusText} (${desktop.configuredSummary})` : '未检测到'}`);
     console.log(`🔓 CLI 上下文: ${cli ? `${cli.statusText} (${cli.configuredSummary}) [${cliBin}]` : '未检测到'}`);
+    if (cliFlash) {
+      if (cliFlash.ok) {
+        const modes = Array.from(new Set((cliFlash.hooks || []).map((h) => h.mode))).join('+');
+        console.log(`⚡ CLI Flash 3.8: ${cliFlash.patched ? `已补丁 (${modes})` : '未补丁'} [${cliBin}]`);
+      } else {
+        console.log(`⚡ CLI Flash 3.8: 检测失败 (${cliFlash.error})`);
+      }
+    }
     return;
   }
 

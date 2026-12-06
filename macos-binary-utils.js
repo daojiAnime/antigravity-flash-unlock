@@ -12,6 +12,65 @@ const LC_SEGMENT_64 = 0x19;
 const LC_UUID = 0x1b;
 const CPU_TYPE_ARM64 = 0x0100000c;
 const CPU_TYPE_X86_64 = 0x01000007;
+const ARM64_CODESIGN_PAGESIZE = 16384;
+
+function detectMachOArchSync(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const header = Buffer.alloc(8);
+    const n = fs.readSync(fd, header, 0, 8, 0);
+    if (n < 8 || header.readUInt32LE(0) !== MH_MAGIC_64) return null;
+    const cputype = header.readUInt32LE(4);
+    if (cputype === CPU_TYPE_ARM64) return 'arm64';
+    if (cputype === CPU_TYPE_X86_64) return 'x86-64';
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function resolveCodesignPageSize(filePath, options = {}) {
+  if (Number.isInteger(options.pagesize) && options.pagesize >= 0) {
+    return options.pagesize;
+  }
+  const arch = options.arch || detectMachOArchSync(filePath);
+  // Apple Silicon 大体积二进制（如 Go 产物 >200MB）用默认 4KB 页会让 CodeDirectory 超出 XNU 上限，触发 SIGKILL (137)
+  return arch === 'arm64' ? ARM64_CODESIGN_PAGESIZE : null;
+}
+
+function parseCodesignPageSize(rawOut) {
+  const m = String(rawOut || '').match(/Page size=(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+function readMachOCodesignPageSizeSync(filePath, options = {}) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const codesignBin = options.codesignBin || 'codesign';
+  try {
+    if (typeof options._execFileSync === 'function') {
+      const out = options._execFileSync(codesignBin, ['-dv', '--verbose=4', filePath], {
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      return parseCodesignPageSize(out);
+    }
+    const res = spawnSync(codesignBin, ['-dv', '--verbose=4', filePath], {
+      encoding: 'utf8',
+      timeout: 5000
+    });
+    return parseCodesignPageSize(`${res.stdout || ''}\n${res.stderr || ''}`);
+  } catch (e) {
+    const combined = `${e && e.stdout ? e.stdout : ''}\n${e && e.stderr ? e.stderr : ''}`;
+    return parseCodesignPageSize(combined);
+  }
+}
 
 function isMachO64Buffer(buf) {
   return Buffer.isBuffer(buf) && buf.length >= 64 && buf.readUInt32LE(0) === MH_MAGIC_64;
@@ -211,9 +270,13 @@ function resignMachOFileSync(filePath, entitlementsSourcePath = null, options = 
   const runSync = typeof options._execFileSync === 'function' ? options._execFileSync : execFileSync;
   const codesignBin = options.codesignBin || 'codesign';
   const xml = extractMachOEntitlementsXmlSync(entitlementsSourcePath || filePath, options);
+  const pagesize = resolveCodesignPageSize(filePath, options);
   let entPath = null;
   try {
     const args = ['--force', '--sign', '-', '--options', 'runtime'];
+    if (pagesize !== null) {
+      args.push('--pagesize', String(pagesize));
+    }
     if (xml) {
       entPath = path.join(os.tmpdir(), `ag-ent-${process.pid}-${Date.now()}.plist`);
       fs.writeFileSync(entPath, xml, 'utf8');
@@ -226,7 +289,7 @@ function resignMachOFileSync(filePath, entitlementsSourcePath = null, options = 
       timeout: 15000,
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    return { ok: true, entitlementsPreserved: Boolean(xml), signatureMode: 'ad-hoc' };
+    return { ok: true, entitlementsPreserved: Boolean(xml), signatureMode: 'ad-hoc', pagesize };
   } finally {
     if (entPath) {
       try { fs.unlinkSync(entPath); } catch {}
@@ -238,9 +301,13 @@ async function resignMachOFileAsync(filePath, entitlementsSourcePath = null, opt
   const runAsync = typeof options._execFile === 'function' ? options._execFile : execFile;
   const codesignBin = options.codesignBin || 'codesign';
   const xml = await extractMachOEntitlementsXmlAsync(entitlementsSourcePath || filePath, options);
+  const pagesize = resolveCodesignPageSize(filePath, options);
   let entPath = null;
   try {
     const args = ['--force', '--sign', '-', '--options', 'runtime'];
+    if (pagesize !== null) {
+      args.push('--pagesize', String(pagesize));
+    }
     if (xml) {
       entPath = path.join(os.tmpdir(), `ag-ent-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.plist`);
       await fs.promises.writeFile(entPath, xml, 'utf8');
@@ -259,7 +326,7 @@ async function resignMachOFileAsync(filePath, entitlementsSourcePath = null, opt
         else resolve();
       });
     });
-    return { ok: true, entitlementsPreserved: Boolean(xml), signatureMode: 'ad-hoc' };
+    return { ok: true, entitlementsPreserved: Boolean(xml), signatureMode: 'ad-hoc', pagesize };
   } finally {
     if (entPath) {
       try { await fs.promises.unlink(entPath); } catch {}
@@ -291,7 +358,10 @@ function atomicWriteMachOBinarySync(targetPath, buf, options = {}) {
     fs.writeFileSync(tmpPath, buf);
     try { fs.chmodSync(tmpPath, 0o755); } catch {}
     if (shouldResignMachO(buf, options)) {
-      signResult = resignMachOFileSync(tmpPath, options.entitlementsSourcePath || targetPath, options);
+      signResult = resignMachOFileSync(tmpPath, options.entitlementsSourcePath || targetPath, {
+        ...options,
+        arch: options.arch || info.arch
+      });
     }
     fs.renameSync(tmpPath, targetPath);
     return signResult;
@@ -313,7 +383,10 @@ async function atomicWriteMachOBinaryAsync(targetPath, buf, options = {}) {
     await fs.promises.writeFile(tmpPath, buf);
     try { await fs.promises.chmod(tmpPath, 0o755); } catch {}
     if (shouldResignMachO(buf, options)) {
-      signResult = await resignMachOFileAsync(tmpPath, options.entitlementsSourcePath || targetPath, options);
+      signResult = await resignMachOFileAsync(tmpPath, options.entitlementsSourcePath || targetPath, {
+        ...options,
+        arch: options.arch || info.arch
+      });
     }
     await fs.promises.rename(tmpPath, targetPath);
     return signResult;
@@ -520,8 +593,12 @@ module.exports = {
   LC_UUID,
   CPU_TYPE_ARM64,
   CPU_TYPE_X86_64,
+  ARM64_CODESIGN_PAGESIZE,
   isMachO64Buffer,
   parseMachO64,
+  detectMachOArchSync,
+  resolveCodesignPageSize,
+  readMachOCodesignPageSizeSync,
   getMachODataSearchRanges,
   extractMachOEntitlementsXmlSync,
   extractMachOEntitlementsXmlAsync,

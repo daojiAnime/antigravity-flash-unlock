@@ -22,8 +22,10 @@ const crypto = require('crypto');
 const { execFile, execFileSync } = require('child_process');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
 const {
+  ARM64_CODESIGN_PAGESIZE,
   isMachO64Buffer,
   parseMachO64,
+  readMachOCodesignPageSizeSync,
   atomicWriteMachOBinarySync,
   atomicWriteMachOBinaryAsync,
   isExactMacLanguageServerProcess,
@@ -2270,6 +2272,52 @@ function resolveUnlockTargetPath(options = {}) {
 /**
  * 执行上下文长度模式应用与已知态安全互切 (default / fixed / dynamic)
  */
+function shouldRepairArm64PageSizeSignature(targetSpec, analysis, options = {}) {
+  if (process.platform !== 'darwin' || options.skipCodesign === true) return false;
+  if (!targetSpec || targetSpec.mode === 'default') return false;
+  if (!analysis || analysis.status === 'not_patched' || analysis.arch !== 'arm64' || !analysis.targetPath) {
+    return false;
+  }
+  const pageSize = readMachOCodesignPageSizeSync(analysis.targetPath, {
+    codesignBin: options.codesignBin,
+    _execFileSync: options._execFileSync
+  });
+  return pageSize !== null && pageSize < ARM64_CODESIGN_PAGESIZE;
+}
+
+function buildArm64PageSizeRepairResult(baseResult, signRes) {
+  return {
+    ...baseResult,
+    resigned: true,
+    signResult: signRes,
+    message: `${baseResult.message.replace(/。$/, '')}（已自动修复 macOS arm64 16KB 页大小签名）。`
+  };
+}
+
+function maybeRepairArm64PageSizeSync(targetSpec, analysis, baseResult, options = {}) {
+  if (!shouldRepairArm64PageSizeSignature(targetSpec, analysis, options)) return baseResult;
+  const buf = fs.readFileSync(analysis.targetPath);
+  const signRes = atomicWriteMachOBinarySync(analysis.targetPath, buf, {
+    entitlementsSourcePath: analysis.targetPath,
+    codesignBin: options.codesignBin,
+    skipCodesign: options.skipCodesign,
+    _execFileSync: options._execFileSync
+  });
+  return buildArm64PageSizeRepairResult(baseResult, signRes);
+}
+
+async function maybeRepairArm64PageSizeAsync(targetSpec, analysis, baseResult, preloadedBuf, options = {}) {
+  if (!shouldRepairArm64PageSizeSignature(targetSpec, analysis, options)) return baseResult;
+  const buf = preloadedBuf ? Buffer.from(preloadedBuf) : await fs.promises.readFile(analysis.targetPath);
+  const signRes = await atomicWriteMachOBinaryAsync(analysis.targetPath, buf, {
+    entitlementsSourcePath: analysis.targetPath,
+    codesignBin: options.codesignBin,
+    skipCodesign: options.skipCodesign,
+    _execFile: options._execFile
+  });
+  return buildArm64PageSizeRepairResult(baseResult, signRes);
+}
+
 function applyUnlock(options = {}) {
   if (process.platform !== 'win32' && process.platform !== 'darwin') {
     return {
@@ -2305,53 +2353,9 @@ function applyUnlock(options = {}) {
     };
   }
 
-  // 幂等检查
-  if (targetSpec.mode === 'default' && analysis.status === 'not_patched') {
-    return {
-      ok: true,
-      alreadyPatched: true,
-      alreadyRestored: true,
-      alreadyMatched: true,
-      configuredMode: 'default',
-      configuredLimitTokens: analysis.gate3a?.origLimit || DEFAULT_CHECKPOINT_TOKENS,
-      needsRestart: false,
-      message: '当前已经处于宿主默认状态，无需重复切换。',
-      analysis
-    };
-  }
-  if (
-    targetSpec.mode === 'dynamic' &&
-    analysis.status !== 'not_patched' &&
-    analysis.configuredMode === 'dynamic'
-  ) {
-    return {
-      ok: true,
-      alreadyPatched: true,
-      alreadyMatched: true,
-      configuredMode: 'dynamic',
-      configuredLimitTokens: null,
-      needsRestart: analysis.status === 'patched_pending_restart',
-      message: '当前已经处于「动态跟随模型（透传）」模式，无需重复写入。',
-      analysis
-    };
-  }
-  if (
-    targetSpec.mode === 'fixed' &&
-    analysis.status !== 'not_patched' &&
-    analysis.configuredMode === 'fixed' &&
-    analysis.configuredLimitTokens === targetSpec.limitTokens
-  ) {
-    return {
-      ok: true,
-      alreadyPatched: true,
-      alreadyMatched: true,
-      configuredMode: 'fixed',
-      configuredLimitTokens: targetSpec.limitTokens,
-      needsRestart: analysis.status === 'patched_pending_restart',
-      message: `当前已经应用固定上限 ${targetSpec.limitTokens.toLocaleString('en-US')} tokens，无需重复写入。`,
-      analysis
-    };
-  }
+  // 幂等检查（若 macOS arm64 已补丁二进制仍使用 4KB 页签名，自动原地原子重签为 16KB 页避免 SIGKILL 137）
+  const idemRes = checkUnlockIdempotency(targetSpec, analysis);
+  if (idemRes) return maybeRepairArm64PageSizeSync(targetSpec, analysis, idemRes, options);
 
   const { gate3a, gate3b, serializerGate, arch, targetPath, sha256: beforeSha256, fileSize } = analysis;
   const scopedBackupDir = resolveBackupDirForTarget(options.backupDir, targetPath);
@@ -2815,7 +2819,7 @@ async function applyUnlockAsync(options = {}) {
     }
 
     const idemRes = checkUnlockIdempotency(targetSpec, analysis);
-    if (idemRes) return idemRes;
+    if (idemRes) return maybeRepairArm64PageSizeAsync(targetSpec, analysis, idemRes, preloadedBuf, options);
 
     const { gate3a, gate3b, serializerGate, arch, targetPath, sha256: beforeSha256, fileSize } = analysis;
     const scopedBackupDir = resolveBackupDirForTarget(options.backupDir, targetPath);
@@ -3351,6 +3355,7 @@ module.exports = {
   synthesizeAnalysisStatus,
   applyUnlock,
   applyUnlockAsync,
+  maybeRepairArm64PageSizeSync,
   restoreUnlock,
   restoreUnlockAsync,
   invalidateUnlockCache,
