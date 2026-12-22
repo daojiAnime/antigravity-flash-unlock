@@ -2,7 +2,7 @@
 """Unlock hidden `gemini-3.8-flash-tiered` (MODEL_PLACEHOLDER_M322) in `agy` CLI
 and expose it in both the main model picker and Orchestrator (planner/executor).
 
-Verified target: macOS arm64 `agy` 1.5.20 (unstripped Go Mach-O binary).
+Verified targets: macOS arm64 `agy` 1.5.20 and 1.5.32 (Go Mach-O binary).
 
 What it patches (dynamically resolved via Go pclntab & Mach-O headers):
   1. `codeassistclient.(*CodeAssistClient).fetchAvailableModels` return path:
@@ -49,6 +49,7 @@ DISPLAY_NAME = b"Gemini 3.8 Flash"
 CAVE_MAGIC = b"AGY_FLASH_M322_V2\x00"
 
 SYM_FETCH = "codeassistclient.(*CodeAssistClient).fetchAvailableModels"
+SYM_FETCH_ENTRY = "codeassistclient.(*CodeAssistClient).fetchAvailableModelsEntry"
 SYM_TO_CONFIG = "codeassistclient.modelDetailsToClientModelConfig"
 SYM_ORCH_ROLES = "store.parseOrchestratorRoles"
 
@@ -526,8 +527,19 @@ class Arm64Asm:
         return self.insns
 
 
-def build_cave_blob(cave_va: int):
+def build_cave_blob(cave_va: int, fetch_variant: str = "legacy"):
     """Assemble static strings + three pure-leaf ARM64 hooks at `cave_va`.
+
+    `fetch_variant` selects the return-site shape of fetchAvailableModels:
+      - "legacy": site is `mov x1, xzr; mov x2, xzr; ldr x29, [sp], #0x10; ret`
+      - "ldr_sp60": site is `ldp x1, x2, [sp,#0x50]; ldr x0, [sp,#0x60];
+        ldur x29, [sp,#-8]; ldr x30, [sp], #0xa0; ret` (agy >= 1.5.28).
+        The displaced load is emitted as the cave prelude, and x1/x2 (error
+        return) are left untouched.
+      - "entry_store:<off>": site is `str x0, [sp, #<off>]` in
+        `fetchAvailableModelsEntry` after `fetchServedModels` returns a
+        response in x0 (agy >= 1.5.32). The displaced store is emitted at
+        the cave tail before RET, preserving x0 and all error returns.
 
     Layout:
       +0x00: CAVE_MAGIC
@@ -538,6 +550,12 @@ def build_cave_blob(cave_va: int):
       +0x..: hook_display_name
       +0x..: hook_orchestrator_json
     """
+    entry_store_off: int | None = None
+    if fetch_variant.startswith("entry_store:"):
+        entry_store_off = int(fetch_variant.split(":", 1)[1], 0)
+        if entry_store_off % 8 != 0 or not (0 <= entry_store_off <= 32760):
+            raise PatchError(f"Invalid entry_store stack offset: {entry_store_off:#x}")
+
     header = bytearray(0x80)
     header[0x00:0x00 + len(CAVE_MAGIC)] = CAVE_MAGIC
     header[0x20:0x20 + len(MODEL_ID)] = MODEL_ID
@@ -551,6 +569,8 @@ def build_cave_blob(cave_va: int):
     # --- Routine 1: hook_fetch (append gemini-3.8-flash-tiered to ModelIds) ---
     hook_fetch_va = cave_va + 0x80
     a1 = Arm64Asm(hook_fetch_va)
+    if fetch_variant == "ldr_sp60":
+        a1.emit(enc_ldr_uoff(0, 31, 0x60))                       # displaced: ldr x0, [sp, #0x60]
     a1.defer(lambda va, lb: enc_cbz(va, lb["done"], 0))
     a1.emit(enc_ldp(5, 6, 0, 0x20))                              # AgentModelSorts ptr, len
     a1.defer(lambda va, lb: enc_cbz(va, lb["done"], 5))
@@ -595,7 +615,10 @@ def build_cave_blob(cave_va: int):
     a1.emit(enc_str_uoff(7, 5, 0x20))
 
     a1.label("done")
-    a1.emit(ENC_MOV_X1_XZR)
+    if fetch_variant == "legacy":
+        a1.emit(ENC_MOV_X1_XZR)
+    elif entry_store_off is not None:
+        a1.emit(enc_str_uoff(0, 31, entry_store_off))              # displaced: str x0, [sp, #off]
     a1.emit(ENC_RET)
     insns1 = a1.finish()
 
@@ -743,20 +766,122 @@ def build_cave_blob(cave_va: int):
 # Locate hook sites inside functions by exact instruction signature
 # ---------------------------------------------------------------------------
 
-def find_fetch_hook_site(data: bytes, macho: MachoInfo, entryoff: int, size: int) -> tuple[int, int, bool]:
+def _cbz_x1_target_off(word: int, off: int) -> int | None:
+    if (word & 0xFF00001F) not in (0xB4000001, 0x34000001):
+        return None
+    imm19 = (word >> 5) & 0x7FFFF
+    if imm19 & 0x40000:
+        imm19 -= 0x80000
+    return off + (imm19 << 2)
+
+
+def _str_x0_sp_offset(word: int) -> int | None:
+    # str x0, [sp, #imm] (unsigned scaled offset)
+    if (word & 0xFFC003FF) != 0xF90003E0:
+        return None
+    return ((word >> 10) & 0xFFF) * 8
+
+
+def _resolve_existing_entry_variant(
+    data: bytes,
+    macho: MachoInfo,
+    site_fileoff: int,
+    site_word: int,
+) -> str | None:
+    """Recover the entry_store variant from a hook site already patched to BL."""
+    if (site_word & 0xFC000000) != 0x94000000:
+        return None
+    site_va = macho.text_vmaddr + (site_fileoff - macho.text_fileoff)
+    hook_va = decode_bl_target(site_va, site_word)
+    if hook_va is None:
+        return None
+    hook_off = va_to_fileoff(macho, hook_va)
+    if hook_off is None:
+        return None
+    veneer_target = decode_veneer_target(data, hook_off, hook_va)
+    if veneer_target is not None:
+        hook_va = veneer_target
+        hook_off = va_to_fileoff(macho, hook_va)
+        if hook_off is None:
+            return None
+    cave_off = hook_off - 0x80
+    if cave_off < 0 or data[cave_off:cave_off + len(CAVE_MAGIC)] != CAVE_MAGIC:
+        return None
+    scan_end = min(hook_off + 0x400, len(data) - 8)
+    for pos in range(hook_off, scan_end, 4):
+        store_off = _str_x0_sp_offset(_u32(data, pos))
+        if store_off is not None and _u32(data, pos + 4) == ENC_RET:
+            return f"entry_store:{store_off:#x}"
+    return None
+
+
+def find_fetch_hook_site(data: bytes, macho: MachoInfo, entryoff: int, size: int) -> tuple[int, int, bool, str]:
     fstart = macho.text_fileoff + entryoff
     fend = fstart + size
     tail_sig = struct.pack("<II", 0xAA1F03E2, 0xF85F83FD)
     idx = data.find(tail_sig, fstart, fend)
-    if idx < fstart + 4:
-        raise PatchError("Could not locate fetchAvailableModels return site")
-    site_fileoff = idx - 4
-    orig_word = _u32(data, site_fileoff)
-    already = (orig_word & 0xFC000000) == 0x94000000
-    if not already and orig_word != ENC_MOV_X1_XZR:
-        raise PatchError(f"Unexpected instruction at fetchAvailableModels hook site: 0x{orig_word:08x}")
-    site_va = macho.text_vmaddr + (site_fileoff - macho.text_fileoff)
-    return site_fileoff, site_va, already
+    if idx >= fstart + 4:
+        site_fileoff = idx - 4
+        orig_word = _u32(data, site_fileoff)
+        already = (orig_word & 0xFC000000) == 0x94000000
+        if not already and orig_word != ENC_MOV_X1_XZR:
+            raise PatchError(f"Unexpected instruction at fetchAvailableModels hook site: 0x{orig_word:08x}")
+        site_va = macho.text_vmaddr + (site_fileoff - macho.text_fileoff)
+        return site_fileoff, site_va, already, "legacy"
+
+    # agy >= 1.5.28 return shape:
+    #   ldp  x1, x2, [sp, #0x50]
+    #   ldr  x0, [sp, #0x60]      <- hook site (displaced into the cave prelude)
+    #   ldur x29, [sp, #-8]
+    #   ldr  x30, [sp], #0xa0
+    #   ret
+    lead = struct.pack("<I", 0xA9450BE1)
+    rest = struct.pack("<III", 0xF85F83FD, 0xF84A07FE, 0xD65F03C0)
+    # Success path is preceded by `str x0,[sp,#0x60]; stp xzr,xzr,[sp,#0x50]`;
+    # the early error-return path uses `str xzr,...; stp x1,x2,...` instead.
+    success_marker = struct.pack("<II", 0xF90033E0, 0xA9057FFF)
+    fallback: tuple[int, int, bool, str] | None = None
+    pos = fstart
+    while pos + 20 <= fend:
+        i = data.find(lead, pos, fend)
+        if i < 0:
+            break
+        if i + 20 <= fend and data[i + 8:i + 20] == rest:
+            site_fileoff = i + 4
+            orig_word = _u32(data, site_fileoff)
+            already = (orig_word & 0xFC000000) == 0x94000000
+            if already or orig_word == 0xF94033E0:  # ldr x0, [sp, #0x60]
+                site_va = macho.text_vmaddr + (site_fileoff - macho.text_fileoff)
+                hit = (site_fileoff, site_va, already, "ldr_sp60")
+                pre = data[max(fstart, i - 0x40):i]
+                if success_marker in pre:
+                    return hit
+                if fallback is None:
+                    fallback = hit
+        pos = i + 4
+
+    if fallback is not None:
+        return fallback
+
+    # agy >= 1.5.32: `fetchAvailableModelsEntry` checks the error returned by
+    # `fetchServedModels` with `cbz x1, success`, then stores the response
+    # pointer with `str x0, [sp, #imm]` on the success path.
+    for off in range(fstart, fend - 4, 4):
+        tgt = _cbz_x1_target_off(_u32(data, off), off)
+        if tgt is None or not (fstart <= tgt < fend):
+            continue
+        tw = _u32(data, tgt)
+        store_off = _str_x0_sp_offset(tw)
+        if store_off is not None:
+            site_va = macho.text_vmaddr + (tgt - macho.text_fileoff)
+            return tgt, site_va, False, f"entry_store:{store_off:#x}"
+        if (tw & 0xFC000000) == 0x94000000:
+            variant = _resolve_existing_entry_variant(data, macho, tgt, tw)
+            if variant is not None:
+                site_va = macho.text_vmaddr + (tgt - macho.text_fileoff)
+                return tgt, site_va, True, variant
+
+    raise PatchError("Could not locate fetchAvailableModels return site")
 
 
 def find_disp_hook_site(data: bytes, macho: MachoInfo, entryoff: int, size: int) -> tuple[int, int, bool]:
@@ -993,18 +1118,28 @@ def plan_hook_calls(
     return tuple(_plan_single_hook(data, macho, cave_va, cave_len, h, claimed, func_ranges_ref) for h in hooks)
 
 
+def _locate_fetch_symbol(data: bytes) -> tuple[int, int, str]:
+    for sym in (SYM_FETCH, SYM_FETCH_ENTRY):
+        try:
+            return locate_symbols(data, [sym])[sym]
+        except PatchError:
+            continue
+    raise PatchError(f"Missing Go symbols in binary: {[SYM_FETCH, SYM_FETCH_ENTRY]}")
+
+
 def patch_binary(raw: bytes) -> PatchResult:
     """纯函数公共入口：解析 arm64 Mach-O 并生成完整补丁字节与状态摘要."""
     macho = parse_macho_arm64(raw)
-    syms = locate_symbols(raw, [SYM_FETCH, SYM_TO_CONFIG, SYM_ORCH_ROLES])
-    cave_off, cave_exists = find_text_cave(raw, macho, needed_bytes=len(build_cave_blob(0)[0]))
+    fetch_sym = _locate_fetch_symbol(raw)
+    syms = locate_symbols(raw, [SYM_TO_CONFIG, SYM_ORCH_ROLES])
+    fetch_off, fetch_va, fetch_patched, fetch_variant = find_fetch_hook_site(raw, macho, *fetch_sym[:2])
+    cave_off, cave_exists = find_text_cave(raw, macho, needed_bytes=len(build_cave_blob(0, fetch_variant)[0]))
     cave_va = fileoff_to_va(macho, cave_off)
 
-    fetch_off, fetch_va, fetch_patched = find_fetch_hook_site(raw, macho, *syms[SYM_FETCH][:2])
     disp_off, disp_va, disp_patched = find_disp_hook_site(raw, macho, *syms[SYM_TO_CONFIG][:2])
     orch_off, orch_va, orch_patched = find_orch_hook_site(raw, macho, *syms[SYM_ORCH_ROLES][:2])
 
-    blob, hook_fetch_va, hook_disp_va, hook_orch_va = build_cave_blob(cave_va)
+    blob, hook_fetch_va, hook_disp_va, hook_orch_va = build_cave_blob(cave_va, fetch_variant)
     plans = plan_hook_calls(
         raw,
         macho,

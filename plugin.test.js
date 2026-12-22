@@ -820,3 +820,98 @@ open(sys.argv[1], "wb").write(buf)
   }
 });
 
+
+test('agy-flash-patch.py [S4]: 适配 agy 1.5.32 fetchAvailableModelsEntry + entry_store 变体且重复打补丁幂等', () => {
+  const { execFileSync } = require('child_process');
+  const scriptPath = path.join(__dirname, 'agy-flash-patch.py');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fu-agy-cli-s4-'));
+  try {
+    const binPath = path.join(tmpDir, 'agy_mini_entry');
+    const mkCode = `
+import json, struct, sys
+seg_size, tail_pad = 0x20000, 0x1000
+buf = bytearray(seg_size)
+lc_text_size = 72 + 80 * 2
+sizeofcmds = lc_text_size + 16
+text_off, text_size = 0x200, 0x4000
+ro_off, ro_size = text_off + text_size, (seg_size - tail_pad) - (text_off + text_size)
+struct.pack_into("<IIIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 2, sizeofcmds, 0, 0)
+off = 32
+struct.pack_into("<II", buf, off, 0x19, lc_text_size)
+buf[off + 8:off + 14] = b"__TEXT"
+struct.pack_into("<QQQQIIII", buf, off + 24, 0x100000000, seg_size, 0, seg_size, 5, 5, 2, 0)
+s1, s2 = off + 72, off + 72 + 80
+buf[s1:s1 + 6] = b"__text"
+struct.pack_into("<QQI", buf, s1 + 32, 0x100000000 + text_off, text_size, text_off)
+buf[s2:s2 + 16] = b"__lrodata_gopcln"
+struct.pack_into("<QQI", buf, s2 + 32, 0x100000000 + ro_off, ro_size, ro_off)
+struct.pack_into("<IIII", buf, off + lc_text_size, 0x1D, 16, 0, 0)
+
+# new fetch shape: cbz x1, +8 ; ret ; str x0, [sp, #0x60] ; ret
+struct.pack_into("<IIII", buf, text_off + 0x100, 0xB4000041, 0xD65F03C0, 0xF90033E0, 0xD65F03C0)
+struct.pack_into("<III", buf, text_off + 0x200, 0xB4000062, 0xA9409043, 0x14000003)
+struct.pack_into("<III", buf, text_off + 0x300, 0xB24003E6, 0xAA0603E7, 0x94000010)
+
+nfunc = 1004
+names = [
+    "google3/third_party/jetski/language_server/code_assist_client/codeassistclient.(*CodeAssistClient).fetchAvailableModelsEntry",
+    "codeassistclient.modelDetailsToClientModelConfig",
+    "store.parseOrchestratorRoles",
+] + [f"f.{i}" for i in range(nfunc - 3)]
+entries = [0x100, 0x200, 0x300] + [0x400 + i * 8 for i in range(nfunc - 3)]
+name_blob, name_offs = bytearray(), []
+for n in names:
+    name_offs.append(len(name_blob))
+    name_blob += n.encode("ascii") + b"\\x00"
+pcln_base = ro_off + 0x100
+fnstart_rel = 0x80
+pcln_rel = (fnstart_rel + len(name_blob) + 0x1F) & ~0x1F
+struct.pack_into("<IBBBB", buf, pcln_base, 0xFFFFFFF1, 0, 0, 4, 8)
+struct.pack_into("<Q", buf, pcln_base + 8, nfunc)
+struct.pack_into("<Q", buf, pcln_base + 32, fnstart_rel)
+struct.pack_into("<Q", buf, pcln_base + 64, pcln_rel)
+buf[pcln_base + fnstart_rel:pcln_base + fnstart_rel + len(name_blob)] = name_blob
+ftab = pcln_base + pcln_rel
+finfo_base = (nfunc + 1) * 8
+for i, e in enumerate(entries):
+    finfo = finfo_base + i * 8
+    struct.pack_into("<II", buf, ftab + i * 8, e, finfo)
+    struct.pack_into("<Ii", buf, ftab + finfo, e, name_offs[i])
+struct.pack_into("<II", buf, ftab + nfunc * 8, entries[-1] + 8, 0)
+
+inner = json.dumps({"orchestrators": ["gemini-3.5-pro", "claude-4"], "executors": ["gemini-3.5-pro", "claude-4"]}, indent=8)
+payload = b'"orchestrator-model-roles": ' + json.dumps(inner).encode("ascii")
+buf[ro_off + 0x10000:ro_off + 0x10000 + len(payload)] = payload
+open(sys.argv[1], "wb").write(buf)
+`;
+    execFileSync('python3', ['-B', '-c', mkCode, binPath], { encoding: 'utf8' });
+
+    const locateOut = execFileSync('python3', ['-B', scriptPath, '--binary', binPath, '--locate', '--json'], { encoding: 'utf8' });
+    const summary = JSON.parse(locateOut);
+    assert.equal(summary.patched, false);
+    assert.equal(summary.hooks.length, 3);
+    assert.equal(summary.hooks[0].name, 'fetchAvailable');
+    assert.equal(summary.hooks[0].patched, false);
+
+    const verifyCode = `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("agy_flash_patch", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+raw = open(sys.argv[2], "rb").read()
+r1 = mod.patch_binary(raw)
+assert not r1.unchanged and r1.is_fresh
+assert r1.hooks[0].name == "fetchAvailable"
+assert r1.hooks[0].site_off == 0x308, hex(r1.hooks[0].site_off)
+r2 = mod.patch_binary(r1.buf)
+assert r2.unchanged and r2.patched and not r2.is_fresh
+assert r2.buf == r1.buf
+print("OK")
+`;
+    const out = execFileSync('python3', ['-B', '-c', verifyCode, scriptPath, binPath], { encoding: 'utf8' });
+    assert.equal(out.trim(), 'OK');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -68,6 +68,7 @@ const FUNC_STORE_CHOICE = 'store.(*Store).ContextWindowChoice';
 const FUNC_CHECKPOINT = 'utils.GetCheckpointConfig';
 const FUNC_EXP_CHECKPOINT = 'config.applyFeatureProviderCheckpointOverrideConfig';
 const FUNC_SELECT_EXP_KEY = 'config.selectCheckpointExperimentKey';
+const FUNC_APPLY_CHECKPOINT_EXP = 'config.applyCheckpointExperimentOverride';
 const FUNC_OVERRIDE = 'store.AutoCompactOverride';
 
 const NOP_ARM64 = Buffer.from([0x1f, 0x20, 0x03, 0xd5]);
@@ -493,6 +494,7 @@ function buildFunctions(buf, targetSymbols) {
     FUNC_CHECKPOINT,
     FUNC_EXP_CHECKPOINT,
     FUNC_SELECT_EXP_KEY,
+    FUNC_APPLY_CHECKPOINT_EXP,
     FUNC_OVERRIDE
   ]);
 
@@ -846,90 +848,192 @@ function checkGate3A(buf, textOff, sym, arch, options = {}) {
 }
 
 /**
- * 检测 Gate 3B 状态（验证唯一 call->selectCheckpointExperimentKey->test al,al->jcc 站点）
+ * 检测 Gate 3B 状态（验证唯一 call->selectCheckpointExperimentKey->条件分支站点）
+ * 兼容两种布局：
+ * - 旧版：config.applyFeatureProviderCheckpointOverrideConfig 直接调用 selectCheckpointExperimentKey
+ * - 新版：config.applyFeatureProviderCheckpointOverrideConfig -> config.applyCheckpointExperimentOverride 内调用
  */
-function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch) {
+function checkGate3B(buf, textVA, textOff, symExp, symSelect, arch, symApplyCheckpoint) {
   const fnOff = textOff + symExp.entryoff;
   const fnSize = symExp.size || 0x200;
   const fnVA = textVA + BigInt(symExp.entryoff);
   const body = buf.subarray(fnOff, Math.min(buf.length, fnOff + fnSize));
+
+  const candidates = [symExp];
+  if (symApplyCheckpoint && symApplyCheckpoint.entryoff !== symExp.entryoff) {
+    candidates.push(symApplyCheckpoint);
+  }
+  const candidateView = (sym) => {
+    const off = textOff + sym.entryoff;
+    return {
+      sym,
+      off,
+      va: textVA + BigInt(sym.entryoff),
+      body: buf.subarray(off, Math.min(buf.length, off + (sym.size || 0x200)))
+    };
+  };
+  const dedupeHits = (hits) => Array.from(new Map(hits.map((h) => [h.offset, h])).values());
+  const isNewLayout = (view) => Boolean(symApplyCheckpoint && view.sym.entryoff === symApplyCheckpoint.entryoff);
+  const signExtend = (v, bits) => ((v & (1 << (bits - 1))) ? v - (1 << bits) : v);
+  const encodeArm64B = (fromVA, toVA) => {
+    const delta = Number(toVA - fromVA);
+    if (!Number.isSafeInteger(delta) || delta % 4 !== 0) return null;
+    const imm26 = delta >> 2;
+    if (imm26 < -(1 << 25) || imm26 >= (1 << 25)) return null;
+    return ((0x14000000 | (imm26 & 0x3ffffff)) >>> 0);
+  };
 
   if (arch === 'x86-64') {
     if (!symSelect) return { status: 'unknown', reason: '缺符号 config.selectCheckpointExperimentKey' };
     const selVA = textVA + BigInt(symSelect.entryoff);
     const hits = [];
 
-    for (let rel = 0; rel < body.length - 12; rel++) {
-      if (body[rel] === 0xe8) {
-        const disp = body.readInt32LE(rel + 1);
-        if (fnVA + BigInt(rel + 5 + disp) === selVA) {
-          const window = body.subarray(rel + 5, Math.min(body.length, rel + 105));
-          const tIdx = window.indexOf(Buffer.from([0x84, 0xc0])); // test %al, %al
-          if (tIdx >= 0) {
-            const jOff = rel + 5 + tIdx + 2;
-            const b1 = body[jOff];
-            const b2 = body[jOff + 1];
-            if (b1 === 0x75) {
-              hits.push({ status: 'unpatched', offset: fnOff + jOff, length: 2, jumpType: 'rel8', origBytes: [b1, b2], origHex: Buffer.from([b1, b2]).toString('hex') });
-            } else if (b1 === 0x0f && b2 === 0x85) {
-              const orig = body.subarray(jOff, jOff + 6);
-              hits.push({ status: 'unpatched', offset: fnOff + jOff, length: 6, jumpType: 'rel32', origBytes: Array.from(orig), origHex: Buffer.from(orig).toString('hex') });
-            } else if (b1 === 0x90 && b2 === 0x90) {
-              const run = (jOff + 6 <= body.length && body.subarray(jOff, jOff + 6).every((b) => b === 0x90)) ? 6 : 2;
-              hits.push({ status: 'patched', offset: fnOff + jOff, length: run });
-            } else {
-              hits.push({ status: 'unknown', offset: fnOff + jOff, reason: 'jcc 指令形状不识别' });
+    for (const sym of candidates) {
+      const view = candidateView(sym);
+      const scanBody = view.body;
+      for (let rel = 0; rel < scanBody.length - 12; rel++) {
+        if (scanBody[rel] === 0xe8) {
+          const disp = scanBody.readInt32LE(rel + 1);
+          if (view.va + BigInt(rel + 5 + disp) === selVA) {
+            const window = scanBody.subarray(rel + 5, Math.min(scanBody.length, rel + 105));
+            const tIdx = window.indexOf(Buffer.from([0x84, 0xc0])); // test %al, %al
+            if (tIdx >= 0) {
+              const jOff = rel + 5 + tIdx + 2;
+              const b1 = scanBody[jOff];
+              const b2 = scanBody[jOff + 1];
+              const offset = view.off + jOff;
+              if (isNewLayout(view)) {
+                // 新版仅在实验开关开启时跳过本地配置；锁定为无条件跳转到 skip 分支，保持宿主原有“阻止实验覆盖”语义
+                if (b1 === 0xeb || b1 === 0xe9) {
+                  const length = b1 === 0xeb ? 2 : 6;
+                  hits.push({ status: 'patched', offset, length });
+                } else if (b1 === 0x90 && b2 === 0x90) {
+                  const run = (jOff + 6 <= scanBody.length && scanBody.subarray(jOff, jOff + 6).every((b) => b === 0x90)) ? 6 : 2;
+                  hits.push({ status: 'patched', offset, length: run });
+                } else if (b1 >= 0x70 && b1 <= 0x7f) {
+                  const rel8 = scanBody.readInt8(jOff + 1);
+                  const patched = Buffer.from([0xeb, rel8 & 0xff]);
+                  hits.push({
+                    status: 'unpatched', offset, length: 2, jumpType: 'rel8', forceSkip: true,
+                    patchedHex: patched.toString('hex'),
+                    origBytes: [b1, scanBody[jOff + 1]],
+                    origHex: scanBody.subarray(jOff, jOff + 2).toString('hex')
+                  });
+                } else if (b1 === 0x0f && b2 >= 0x80 && b2 <= 0x8f) {
+                  const disp = scanBody.readInt32LE(jOff + 2);
+                  const target = jOff + 6 + disp;
+                  const patched = Buffer.alloc(6, 0x90);
+                  patched[0] = 0xe9;
+                  patched.writeInt32LE(target - (jOff + 5), 1);
+                  const orig = scanBody.subarray(jOff, jOff + 6);
+                  hits.push({
+                    status: 'unpatched', offset, length: 6, jumpType: 'rel32', forceSkip: true,
+                    patchedHex: patched.toString('hex'),
+                    origBytes: Array.from(orig),
+                    origHex: Buffer.from(orig).toString('hex')
+                  });
+                } else {
+                  hits.push({ status: 'unknown', offset, reason: 'jcc 指令形状不识别' });
+                }
+              } else if (b1 === 0x75) {
+                hits.push({ status: 'unpatched', offset, length: 2, jumpType: 'rel8', origBytes: [b1, b2], origHex: Buffer.from([b1, b2]).toString('hex') });
+              } else if (b1 === 0x0f && b2 === 0x85) {
+                const orig = scanBody.subarray(jOff, jOff + 6);
+                hits.push({ status: 'unpatched', offset, length: 6, jumpType: 'rel32', origBytes: Array.from(orig), origHex: Buffer.from(orig).toString('hex') });
+              } else if (b1 === 0x90 && b2 === 0x90) {
+                const run = (jOff + 6 <= scanBody.length && scanBody.subarray(jOff, jOff + 6).every((b) => b === 0x90)) ? 6 : 2;
+                hits.push({ status: 'patched', offset, length: run });
+              } else {
+                hits.push({ status: 'unknown', offset, reason: 'jcc 指令形状不识别' });
+              }
             }
           }
         }
       }
     }
 
-    if (hits.length === 0) {
+    const uniqueHits = dedupeHits(hits);
+    if (uniqueHits.length === 0) {
       return { status: 'unknown', reason: '未在函数体内找到 call->selectCheckpointExperimentKey->jcc 特征' };
     }
-    if (hits.length > 1) {
-      return { status: 'unknown', reason: `检测到 ${hits.length} 个 Gate 3B 候选站点，拒绝写入`, candidateCount: hits.length };
+    if (uniqueHits.length > 1) {
+      return { status: 'unknown', reason: `检测到 ${uniqueHits.length} 个 Gate 3B 候选站点，拒绝写入`, candidateCount: uniqueHits.length };
     }
-    return hits[0];
+    return uniqueHits[0];
   }
 
   if (arch === 'arm64') {
     if (symSelect) {
       const selVA = textVA + BigInt(symSelect.entryoff);
       const hits = [];
-      for (let rel = 0; rel <= body.length - 8; rel += 4) {
-        const instr = body.readUInt32LE(rel);
-        const targetVA = decodeArm64BlTarget(instr, fnVA + BigInt(rel));
-        if (targetVA === selVA) {
-          const winEnd = Math.min(body.length - 4, rel + 128);
-          for (let jOff = rel + 4; jOff <= winEnd; jOff += 4) {
-            const w = body.readUInt32LE(jOff);
-            // 匹配 tbnz/tbz/cbz/cbnz 条件分支（如 tbnz w0, #0, +12 -> 0x37000060）或已写入的 NOP
-            const isTbzTbnz = ((w & 0x7e000000) >>> 0) === 0x36000000;
-            const isCbzCbnz = ((w & 0x7e000000) >>> 0) === 0x34000000;
-            if (isTbzTbnz || isCbzCbnz) {
-              const orig = body.subarray(jOff, jOff + 4);
-              hits.push({
-                status: 'unpatched',
-                offset: fnOff + jOff,
-                length: 4,
-                jumpType: 'arm64-branch',
-                origBytes: Array.from(orig),
-                origHex: Buffer.from(orig).toString('hex')
-              });
-              break;
-            }
-            if (w === 0xd503201f) {
-              hits.push({ status: 'patched', offset: fnOff + jOff, length: 4 });
-              break;
+      for (const sym of candidates) {
+        const view = candidateView(sym);
+        const scanBody = view.body;
+        for (let rel = 0; rel <= scanBody.length - 8; rel += 4) {
+          const instr = scanBody.readUInt32LE(rel);
+          const targetVA = decodeArm64BlTarget(instr, view.va + BigInt(rel));
+          if (targetVA === selVA) {
+            const winEnd = Math.min(scanBody.length - 4, rel + 128);
+            for (let jOff = rel + 4; jOff <= winEnd; jOff += 4) {
+              const w = scanBody.readUInt32LE(jOff);
+              const offset = view.off + jOff;
+              // 匹配 tbnz/tbz/cbz/cbnz 条件分支（如 tbnz w0, #0, +12 -> 0x37000060）或已写入的 NOP
+              const isTbzTbnz = ((w & 0x7e000000) >>> 0) === 0x36000000;
+              const isCbzCbnz = ((w & 0x7e000000) >>> 0) === 0x34000000;
+              const isUncondB = ((w & 0xfc000000) >>> 0) === 0x14000000;
+              if (isNewLayout(view) && isUncondB) {
+                hits.push({ status: 'patched', offset, length: 4 });
+                break;
+              }
+              if (isTbzTbnz || isCbzCbnz) {
+                const orig = scanBody.subarray(jOff, jOff + 4);
+                if (isNewLayout(view)) {
+                  // 新版分支语义：条件成立时跳过实验覆盖；改写为无条件 B 以锁定 skip 路径
+                  const pcVA = view.va + BigInt(jOff);
+                  const targetVA = isTbzTbnz
+                    ? pcVA + BigInt(signExtend((w >>> 5) & 0x3fff, 14) * 4)
+                    : pcVA + BigInt(signExtend((w >>> 5) & 0x7ffff, 19) * 4);
+                  const bWord = encodeArm64B(pcVA, targetVA);
+                  if (bWord === null) {
+                    hits.push({ status: 'unknown', offset, reason: '无法编码 Gate 3B 跳转覆盖' });
+                    break;
+                  }
+                  const patched = Buffer.alloc(4);
+                  patched.writeUInt32LE(bWord, 0);
+                  hits.push({
+                    status: 'unpatched',
+                    offset,
+                    length: 4,
+                    jumpType: 'arm64-branch',
+                    forceSkip: true,
+                    patchedHex: patched.toString('hex'),
+                    origBytes: Array.from(orig),
+                    origHex: Buffer.from(orig).toString('hex')
+                  });
+                } else {
+                  hits.push({
+                    status: 'unpatched',
+                    offset,
+                    length: 4,
+                    jumpType: 'arm64-branch',
+                    origBytes: Array.from(orig),
+                    origHex: Buffer.from(orig).toString('hex')
+                  });
+                }
+                break;
+              }
+              if (w === 0xd503201f) {
+                hits.push({ status: 'patched', offset, length: 4 });
+                break;
+              }
             }
           }
         }
       }
-      if (hits.length === 1) return hits[0];
-      if (hits.length > 1) {
-        return { status: 'unknown', reason: `检测到 ${hits.length} 个 ARM64 Gate 3B 候选站点，拒绝写入`, candidateCount: hits.length };
+      const uniqueHits = dedupeHits(hits);
+      if (uniqueHits.length === 1) return uniqueHits[0];
+      if (uniqueHits.length > 1) {
+        return { status: 'unknown', reason: `检测到 ${uniqueHits.length} 个 ARM64 Gate 3B 候选站点，拒绝写入`, candidateCount: uniqueHits.length };
       }
     }
 
@@ -1855,6 +1959,7 @@ async function analyzeBinaryAsync(filePath, options = {}) {
     const symCheckpoint = funcs[FUNC_CHECKPOINT];
     const symExp = funcs[FUNC_EXP_CHECKPOINT];
     const symSelect = funcs[FUNC_SELECT_EXP_KEY];
+    const symApplyCheckpoint = funcs[FUNC_APPLY_CHECKPOINT_EXP];
 
     if (!symCheckpoint || !symExp) {
       return {
@@ -1871,7 +1976,7 @@ async function analyzeBinaryAsync(filePath, options = {}) {
     await yieldEventLoop();
 
     const gate3a = checkGate3A(buf, textOff, symCheckpoint, arch, options);
-    const gate3b = checkGate3B(buf, textVA, textOff, symExp, symSelect, arch);
+    const gate3b = checkGate3B(buf, textVA, textOff, symExp, symSelect, arch, symApplyCheckpoint);
     const serializerGate = checkSerializerGate(buf, arch);
 
     staticInfo = {
@@ -1991,6 +2096,7 @@ function analyzeBinary(filePath, options = {}) {
   const symCheckpoint = funcs[FUNC_CHECKPOINT];
   const symExp = funcs[FUNC_EXP_CHECKPOINT];
   const symSelect = funcs[FUNC_SELECT_EXP_KEY];
+  const symApplyCheckpoint = funcs[FUNC_APPLY_CHECKPOINT_EXP];
 
   if (!symCheckpoint || !symExp) {
     return {
@@ -2005,7 +2111,7 @@ function analyzeBinary(filePath, options = {}) {
   }
 
   const gate3a = checkGate3A(buf, textOff, symCheckpoint, arch, options);
-  const gate3b = checkGate3B(buf, textVA, textOff, symExp, symSelect, arch);
+  const gate3b = checkGate3B(buf, textVA, textOff, symExp, symSelect, arch, symApplyCheckpoint);
   const serializerGate = checkSerializerGate(buf, arch);
 
   const proc = checkProcessActivity(target);
@@ -2693,6 +2799,14 @@ function patchUnlockBuffer(buf, targetSpec, gate3a, gate3b, serializerGate, gate
   const isArm64 = arch === 'arm64';
 
   const writeGate3BNop = () => {
+    if (gate3b.forceSkip && gate3b.patchedHex) {
+      const patched = Buffer.from(gate3b.patchedHex, 'hex');
+      buf.set(patched, gate3b.offset);
+      if (!isArm64 && patched.length < (gate3b.length || 2)) {
+        buf.fill(0x90, gate3b.offset + patched.length, gate3b.offset + (gate3b.length || 2));
+      }
+      return;
+    }
     if (isArm64) {
       for (let off = gate3b.offset; off < gate3b.offset + (gate3b.length || 4); off += 4) {
         NOP_ARM64.copy(buf, off);
