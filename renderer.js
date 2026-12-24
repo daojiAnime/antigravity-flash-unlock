@@ -528,7 +528,7 @@
             </label>
             <div class="thr-box">
               <div class="thr-top">
-                <span>自动压缩阈值 (默认 60%)</span>
+                <span>自动压缩阈值 (默认 50%)</span>
                 <label class="thr-input" for="inp-threshold">
                   <input id="inp-threshold" type="number" min="20" max="99" step="1" />
                   <span class="muted">%</span>

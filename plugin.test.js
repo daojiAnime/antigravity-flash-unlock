@@ -15,10 +15,10 @@ const unlock = require('./unlock');
 const { builtinAsar } = require('./asar-engine');
 const { createSidecarHandler } = require('./sidecars/settings/main');
 
-test('core: 默认自动压缩阈值为 60% 且范围校验 (20~99)', () => {
+test('core: 默认自动压缩阈值为 50% 且范围校验 (20~99)', () => {
   const def = core.normalizeCompactSettings({});
   assert.equal(def.autoCompactEnabled, true);
-  assert.equal(def.autoCompactThreshold, 60);
+  assert.equal(def.autoCompactThreshold, 50);
 
   assert.equal(core.validateCompactThreshold(60).ok, true);
   assert.equal(core.validateCompactThreshold(20).ok, true);
@@ -94,13 +94,13 @@ test('core: summarizeGeneratorContext 正确计算 1M 上下文百分比', () =>
   assert.ok(ctx.pct >= 60.0 && ctx.pct < 60.2);
 });
 
-test('main: settings.json 持久化默认 60% 并支持更新读取', () => {
+test('main: settings.json 持久化默认 50% 并支持更新读取', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fu-settings-'));
   const prev = process.env.AGY_FLASH_UNLOCK_DIR;
   process.env.AGY_FLASH_UNLOCK_DIR = tmpDir;
   try {
     const def = mainMod.loadSettings();
-    assert.deepEqual(def, { autoCompactEnabled: true, autoCompactThreshold: 60 });
+    assert.deepEqual(def, { autoCompactEnabled: true, autoCompactThreshold: 50 });
     const saved = mainMod.saveSettings({ autoCompactThreshold: 72, autoCompactEnabled: false });
     assert.deepEqual(saved, { autoCompactEnabled: false, autoCompactThreshold: 72 });
     assert.deepEqual(mainMod.loadSettings(), { autoCompactEnabled: false, autoCompactThreshold: 72 });
@@ -421,7 +421,7 @@ test('installer: Gemini 插件目录与 config.json 注册与卸载闭环', () =
   }
 });
 
-test('sidecar: HTTP API 鉴权与阈值配置读写 (默认 60%)', async () => {
+test('sidecar: HTTP API 鉴权与阈值配置读写 (默认 50%)', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fu-sidecar-'));
   const prev = process.env.AGY_FLASH_UNLOCK_DIR;
   process.env.AGY_FLASH_UNLOCK_DIR = tmpDir;
@@ -437,7 +437,7 @@ test('sidecar: HTTP API 鉴权与阈值配置读写 (默认 60%)', async () => {
     });
     assert.equal(stRes.status, 200);
     const stJson = await stRes.json();
-    assert.equal(stJson.settings.autoCompactThreshold, 60);
+    assert.equal(stJson.settings.autoCompactThreshold, 50);
 
     const saveRes = await fetch(`http://127.0.0.1:${port}/api/settings`, {
       method: 'POST',

@@ -9,7 +9,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const DEFAULT_COMPACT_THRESHOLD = 60;
+  const DEFAULT_COMPACT_THRESHOLD = 50;
   const MIN_COMPACT_THRESHOLD = 20;
   const MAX_COMPACT_THRESHOLD = 99;
 

@@ -406,7 +406,7 @@ function renderSidecarHtml() {
           <div class="thr-head">
             <div class="item-main">
               <span class="item-title">触发阈值</span>
-              <span id="thr-preview" class="item-desc">默认 60%（1M 模型约 629K tokens 触发）</span>
+              <span id="thr-preview" class="item-desc">默认 50%（1M 模型约 524K tokens 触发）</span>
             </div>
             <label class="thr-input-wrap" for="inp-threshold">
               <input id="inp-threshold" type="number" min="20" max="99" step="1" />
@@ -448,7 +448,7 @@ function renderSidecarHtml() {
       const thrPreviewEl = document.getElementById('thr-preview');
       const btnUnlock = document.getElementById('btn-unlock');
 
-      let settings = { autoCompactEnabled: true, autoCompactThreshold: 60 };
+      let settings = { autoCompactEnabled: true, autoCompactThreshold: 50 };
 
       const apiUrl = (p) => token ? p + '?token=' + encodeURIComponent(token) : p;
       const headers = (json) => {

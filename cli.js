@@ -10,7 +10,7 @@ const unlock = require('./unlock');
 const installer = require('./installer');
 
 function printUsage() {
-  console.log(`antigravity-flash-unlock — Gemini 3.8 Flash + 上下文完全解锁 + 可配置自动压缩 (默认 60%)
+  console.log(`antigravity-flash-unlock — Gemini 3.8 Flash + 上下文完全解锁 + 可配置自动压缩 (默认 50%)
 
 用法:
   node cli.js install [--path <app.asar>] [--mode dynamic|fixed] [--limit <N>] [--no-cli]
@@ -24,7 +24,7 @@ function printUsage() {
   node cli.js restore-unlock [--cli]
       从备份还原 language_server / agy CLI 二进制
   node cli.js compact [--threshold <20-99>] [--enable | --disable]
-      配置或查看自动压缩阈值 (默认启用, 阈值 60%)
+      配置或查看自动压缩阈值 (默认启用, 阈值 50%)
   node cli.js flash-cli
       对本地 agy CLI 应用 Gemini 3.8 Flash + Orchestrator 二进制补丁`);
 }
